@@ -49,8 +49,50 @@ def queue(key,fields,photos,caption):
     if len(files)==1: tg('sendPhoto',chat_id=owner,files={'photo':files['p0']},caption=caption)
     else: tg('sendMediaGroup',chat_id=owner,files=files,media=json.dumps([dict(type='photo',media='attach://'+k,caption=caption if k=='p0' else '') for k in files]))
     db.execute("insert or replace into jobs values(?,'pending',?,?)",(key,caption,len(files)))
-    label='Публикация в @oralavto07' if live and key.isdecimal() else 'Тест без публикации'
-    say(label+' • '+key+'\nПодтверди, только если есть разрешение на фото и текст.',reply_markup=json.dumps({'inline_keyboard':[[dict(text=t,callback_data=a+key) for a,t in [('y','✅ Опубликовать'),('n','⏭ Пропустить')]]]}))
+    preview(key,caption)
+
+def preview(key,caption,mid=None):
+    real=live and key.isdecimal()
+    label='Публикация в @oralavto07' if real else 'Тест без публикации'
+    text=f'{label} • {key}\n\n{caption}\n\nПодтверждай только с разрешения на фото, текст и номер.'
+    buttons=[[dict(text='📞 Добавить / изменить номер',callback_data='p'+key)],
+             [dict(text='✅ Опубликовать' if real else '✅ Проверить',callback_data='y'+key),
+              dict(text='⏭ Пропустить',callback_data='n'+key)]]
+    kw=dict(reply_markup=json.dumps(dict(inline_keyboard=buttons)),disable_web_page_preview='true')
+    if mid is None: return say(text,**kw)
+    return tg('editMessageText',chat_id=owner,message_id=mid,text=text,**kw)
+
+db.execute('create table if not exists prompts(prompt integer primary key, job text unique, mid integer, base text)')
+def ask(key,mid,base,error=''):
+    prompt=say(error+'Ответь на это сообщение номером продавца для объявления '+key+
+               ' с его согласия. Формат +7 XXX XXX XX XX. Отмена /cancel',
+               reply_markup=json.dumps(dict(force_reply=True)))
+    db.execute('insert or replace into prompts values(?,?,?,?)',(prompt['message_id'],key,mid,base))
+
+def phone(m):
+    if str(m.get('chat',{}).get('id'))!=owner or str(m.get('from',{}).get('id'))!=owner:return False
+    pid=m.get('reply_to_message',{}).get('message_id')
+    row=db.execute("select job,mid,base from prompts join jobs on job=jobs.id where prompt=? and status='pending'",(pid,)).fetchone()
+    if not row:return False
+    key,mid,base=row
+    raw=m.get('text','').strip()
+    if raw=='/cancel':
+        db.execute('delete from prompts where prompt=?',(pid,))
+        say('Ввод отменён. Подпись сохранена.')
+        return True
+    digits=re.sub(r'[\s()\-]','',raw)
+    if not re.fullmatch(r'(?:\+?7|8)[0-9]{10}',digits):
+        ask(*row,error='Проверь цифры. ')
+        return True
+    d=digits[-10:]
+    cap=base+f'\n\n📞 +7 {d[:3]} {d[3:6]} {d[6:8]} {d[8:]}'
+    old=db.execute('select caption from jobs where id=?',(key,)).fetchone()[0]
+    if old!=cap:
+        preview(key,cap,mid)
+        db.execute('update jobs set caption=? where id=?',(cap,key))
+    db.execute('delete from prompts where prompt=?',(pid,))
+    say('Номер в подписи. Проверь карточку выше.',reply_parameters=json.dumps({'message_id':mid}))
+    return True
 links={}
 class Photo(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -90,6 +132,11 @@ def publish(key,caption,n):
 def decide(q):
     if str(q['from']['id'])!=owner or str(q.get('message',{}).get('chat',{}).get('id'))!=owner:return
     action,key=q['data'][:1],q['data'][1:]
+    if action=='p':
+        row=db.execute("select caption from jobs where id=? and status='pending'",(key,)).fetchone()
+        tg('answerCallbackQuery',callback_query_id=q['id'],text='Введите номер' if row else 'Уже обработано')
+        if row: ask(key,q['message']['message_id'],re.sub(r'\n\n📞 \+7 [0-9 ]+$','',row[0]))
+        return
     if action not in ('y','n'):return
     ok=db.execute("update jobs set status='locked' where id=? and status='pending'",(key,)).rowcount
     try: tg('answerCallbackQuery',callback_query_id=q['id'],text='Принято' if ok else 'Уже обработано')
@@ -130,7 +177,7 @@ def main():
     assert E('BOT_TOKEN') and owner.isdecimal()
     if live:
         assert all(E(k) for k in ['IG_ID','IG_TOKEN','GRAPH_VERSION','PUBLIC_URL']) and E('PUBLIC_URL').startswith('https://')
-        threading.Thread(target=ThreadingHTTPServer(('127.0.0.1',8080),Photo).serve_forever,daemon=True).start()
+        threading.Thread(target=ThreadingHTTPServer(('0.0.0.0',int(E('PORT','8080'))),Photo).serve_forever,daemon=True).start()
     offset=0;next_scan=0
     while True:
         try:
@@ -142,10 +189,11 @@ def main():
                 offset=update['update_id']+1
                 if 'callback_query' in update: decide(update['callback_query'])
                 m=update.get('message',{})
+                if phone(m): continue
                 if str(m.get('chat',{}).get('id'))==owner and m.get('photo'):
                     path=tg('getFile',file_id=m['photo'][-1]['file_id'])['file_path']
                     pic=net.get('https://api.telegram.org/file/bot'+E('BOT_TOKEN')+'/'+path).raise_for_status().content
-                    queue('demo'+secrets.token_hex(4),dict(model='ТЕСТ',city='Уральск',trade=trade_label(m.get('caption',''))),[pic],'Проверка обложки')
+                    queue('demo'+secrets.token_hex(4),dict(model='ТЕСТ',city='Уральск',trade=trade_label(m.get('caption',''))),[pic],m.get('caption') or 'Проверка обложки')
                 elif str(m.get('chat',{}).get('id'))==owner: say('Пришли фото автомобиля для теста без публикации.')
         except Exception as e:
             print(type(e).__name__,flush=True);time.sleep(5)
